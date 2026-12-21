@@ -1,6 +1,9 @@
 const statusElement = document.getElementById("status");
 const downloadButton = document.getElementById("download");
 const progressElement = document.getElementById("progress");
+const MAX_FILE_SIZE = 2_000_000_000_000;
+const MAX_RESPONSE_HEADER_SIZE = 64 * 1024;
+const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
 let wasmPromise;
 let downloading = false;
 
@@ -8,18 +11,47 @@ function setStatus(text) {
   statusElement.textContent = text;
 }
 
-function shareAddress() {
-  let address = location.hash.slice(1);
+function parseShare() {
+  const fragment = location.hash.slice(1);
+  const queryStart = fragment.indexOf("?");
+  if (queryStart <= 0 || queryStart === fragment.length - 1) return null;
+  let address;
   try {
-    address = decodeURIComponent(address);
-  } catch {}
-  return address.trim();
+    address = decodeURIComponent(fragment.slice(0, queryStart)).trim();
+  } catch {
+    return null;
+  }
+  if (!address) return null;
+  const query = new URLSearchParams(fragment.slice(queryStart + 1));
+  const token = query.get("token") || "";
+  const name = (query.get("name") || "tailtransfert-download")
+    .replace(/[\x00-\x1f\x7f]/g, "_")
+    .split(/[\\/]/)
+    .pop() || "tailtransfert-download";
+  return { address, token, name };
+}
+
+function shareProblem(share) {
+  if (!share) return "Incomplete link: the share address is missing.";
+  if (!HEADER_SAFE_TOKEN.test(share.token)) {
+    return "This link is invalid or predates authenticated transfers. Ask the sender for a new link.";
+  }
+  return "";
+}
+
+function hasFilePicker() {
+  return typeof window.showSaveFilePicker === "function";
 }
 
 function formatBytes(bytes) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let unit = 0;
+  let value = bytes;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return unit === 0 ? `${bytes} B` : `${value.toFixed(1)} ${units[unit]}`;
 }
 
 async function loadTailcat() {
@@ -54,123 +86,217 @@ async function readResponseHead(conn) {
   while (end < 0) {
     const chunk = await conn.read();
     if (chunk === null) throw new Error("The sender closed the connection before responding.");
-    if (data.length + chunk.length > 64 * 1024) throw new Error("HTTP response is too large.");
+    if (data.length + chunk.length > MAX_RESPONSE_HEADER_SIZE) throw new Error("HTTP response is too large.");
     const combined = new Uint8Array(data.length + chunk.length);
     combined.set(data);
     combined.set(chunk, data.length);
     data = combined;
     end = findHeaderEnd(data);
   }
-  const lines = new TextDecoder().decode(data.subarray(0, end)).split("\r\n");
+  const lines = new TextDecoder("latin1").decode(data.subarray(0, end)).split("\r\n");
   const status = lines.shift().match(/^HTTP\/\d(?:\.\d)? (\d{3})/);
   if (!status) throw new Error("Invalid HTTP response.");
-  if (Number(status[1]) !== 200) throw new Error(`The sender responded with HTTP ${status[1]}.`);
   const headers = {};
   for (const line of lines) {
     const colon = line.indexOf(":");
-    if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
-  }
-  return { headers, body: data.subarray(end + 4) };
-}
-
-function responseFilename(disposition) {
-  if (disposition) {
-    const extended = disposition.match(/filename\*\s*=\s*([^']*)'[^']*'([^;]+)/i);
-    if (extended) {
-      try {
-        return decodeURIComponent(extended[2].trim());
-      } catch {}
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    if (name === "content-length" && Object.hasOwn(headers, name)) {
+      throw new Error("Duplicate Content-Length header.");
     }
-    const quoted = disposition.match(/filename\s*=\s*"((?:\\.|[^"])*)"/i);
-    if (quoted) return quoted[1].replace(/\\(.)/g, "$1");
-    const plain = disposition.match(/filename\s*=\s*([^;]+)/i);
-    if (plain) return plain[1].trim();
+    headers[name] = line.slice(colon + 1).trim();
   }
-  return "tailtransfert-download";
+  return { status: Number(status[1]), headers, body: data.subarray(end + 4) };
 }
 
-function startBrowserDownload(chunks, filename) {
-  const url = URL.createObjectURL(new Blob(chunks));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+function requireStatus(response, expected) {
+  if (response.status !== expected) throw new Error(`The sender responded with HTTP ${response.status}.`);
+}
+
+function parseContentLength(headers) {
+  const text = headers["content-length"];
+  if (!text || !/^\d+$/.test(text) || text.length > 13) {
+    throw new Error("The sender did not declare a valid file size.");
+  }
+  const length = Number(text);
+  if (!Number.isSafeInteger(length) || length > MAX_FILE_SIZE) {
+    throw new Error("The file exceeds the 2 TB limit.");
+  }
+  return length;
+}
+
+async function sendControl(conn, path, token) {
+  const request = new TextEncoder().encode(
+    `POST ${path} HTTP/1.1\r\nHost: tailtransfert\r\nAuthorization: Bearer ${token}\r\nContent-Length: 0\r\n\r\n`,
+  );
+  await conn.write(request);
+  const response = await readResponseHead(conn);
+  if (response.body.length !== 0) throw new Error("Unexpected response body.");
+  requireStatus(response, 204);
+}
+
+async function notifyFailure(share) {
+  let conn;
+  try {
+    conn = await tailcatDial({
+      addr: share.address,
+      derpMapURL: "https://tailcat.dev/derpmap.json",
+      port: 80,
+    });
+    await sendControl(conn, "/failed", share.token);
+  } catch {
+  } finally {
+    if (conn) conn.close();
+  }
+}
+
+function resetButton() {
+  progressElement.hidden = true;
+  progressElement.removeAttribute("value");
+  downloading = false;
+  downloadButton.disabled = false;
 }
 
 async function downloadFile() {
-  const address = shareAddress();
-  if (!address || downloading) return;
+  if (downloading) return;
+  const share = parseShare();
+  const problem = shareProblem(share);
+  if (problem) {
+    setStatus(problem);
+    return;
+  }
+  if (!hasFilePicker()) {
+    downloadButton.disabled = true;
+    setStatus("Direct disk saving requires desktop Chrome, Edge, or Chromium.");
+    return;
+  }
+
   downloading = true;
   downloadButton.disabled = true;
   progressElement.hidden = false;
   progressElement.removeAttribute("value");
-  let conn;
+
+  let savePicker;
   try {
+    savePicker = window.showSaveFilePicker({ suggestedName: share.name });
+  } catch (error) {
+    resetButton();
+    setStatus(`Download failed: ${error.message}`);
+    return;
+  }
+
+  let fileHandle;
+  try {
+    fileHandle = await savePicker;
+  } catch (error) {
+    resetButton();
+    if (error.name === "AbortError") setStatus("Ready to download the file.");
+    else setStatus(`Download failed: ${error.message}`);
+    return;
+  }
+
+  let writer;
+  let fileClosed = false;
+  let conn;
+  let ownsAttempt = false;
+  let total = 0;
+  let bodyRead = 0;
+  let saved = 0;
+  let confirmed = false;
+  let fileSaved = false;
+
+  try {
+    writer = await fileHandle.createWritable();
     setStatus("Connecting to the sender…");
     conn = await tailcatDial({
-      addr: address,
+      addr: share.address,
       derpMapURL: "https://tailcat.dev/derpmap.json",
       port: 80,
     });
-    const request = new TextEncoder().encode("GET / HTTP/1.1\r\nHost: tailtransfert\r\nConnection: close\r\n\r\n");
-    await conn.write(request);
-    const head = await readResponseHead(conn);
-    const lengthText = head.headers["content-length"];
-    const total = lengthText && /^\d+$/.test(lengthText) ? Number(lengthText) : null;
-    const filename = responseFilename(head.headers["content-disposition"]);
-    const chunks = [];
-    let received = 0;
 
-    const add = (chunk) => {
-      if (!chunk.length) return;
-      chunks.push(chunk);
-      received += chunk.length;
-      if (total === null) {
-        setStatus(`Received ${formatBytes(received)}…`);
-      } else {
-        const percent = Math.min(100, Math.floor((100 * received) / total));
-        progressElement.value = percent;
-        setStatus(`Received ${formatBytes(received)} of ${formatBytes(total)} (${percent}%)`);
-      }
+    const get = new TextEncoder().encode("GET / HTTP/1.1\r\nHost: tailtransfert\r\n\r\n");
+    await conn.write(get);
+    const head = await readResponseHead(conn);
+    requireStatus(head, 200);
+    ownsAttempt = true;
+    total = parseContentLength(head.headers);
+    progressElement.value = 0;
+    setStatus(`Receiving ${formatBytes(total)}…`);
+
+    const writeChunk = async (chunk) => {
+      if (chunk.length === 0) return;
+      if (bodyRead + chunk.length > total) throw new Error("The received file exceeds the declared size.");
+      bodyRead += chunk.length;
+      await writer.write(chunk);
+      saved += chunk.length;
+      const percent = total === 0 ? 0 : Math.min(99, Math.floor((100 * saved) / total));
+      progressElement.value = percent;
+      setStatus(`Saved ${formatBytes(saved)} of ${formatBytes(total)} (${percent}%)`);
     };
 
-    add(head.body);
-    while (total === null || received < total) {
+    await writeChunk(head.body);
+    while (bodyRead < total) {
       const chunk = await conn.read();
-      if (chunk === null) break;
-      add(chunk);
-      if (total !== null && received > total) throw new Error("The received file exceeds the declared size.");
+      if (chunk === null) throw new Error("The sender closed the connection before sending the whole file.");
+      await writeChunk(chunk);
     }
-    if (total !== null && received !== total) throw new Error("Incomplete download.");
-    if (total === null) progressElement.removeAttribute("value");
-    else progressElement.value = 100;
-    startBrowserDownload(chunks, filename);
-    setStatus(`Download ready: ${filename} (${formatBytes(received)}).`);
+    if (saved !== total) throw new Error("Only part of the file was saved.");
+
+    await writer.close();
+    fileClosed = true;
+    fileSaved = true;
+    progressElement.value = 100;
+    setStatus("File saved. Confirming to the sender…");
+
+    await sendControl(conn, "/complete", share.token);
+    confirmed = true;
+    await conn.closeWrite();
+    while ((await conn.read()) !== null) {}
+    setStatus(`Saved: ${share.name} (${formatBytes(total)}).`);
   } catch (error) {
-    progressElement.hidden = true;
-    setStatus(`Download failed: ${error.message}`);
-    downloadButton.disabled = false;
+    if (writer && !fileClosed) {
+      try { await writer.abort(); } catch {}
+    }
+    if (conn) {
+      conn.close();
+      conn = undefined;
+    }
+    if (ownsAttempt && !confirmed) await notifyFailure(share);
+    if (fileSaved) {
+      if (confirmed) setStatus(`Saved: ${share.name} (${formatBytes(total)}).`);
+      else setStatus(`File saved, but the sender was not notified: ${error.message}`);
+    } else {
+      progressElement.hidden = true;
+      setStatus(`Download failed: ${error.message}`);
+    }
   } finally {
-    if (conn) conn.close();
     downloading = false;
+    downloadButton.disabled = fileSaved;
   }
 }
 
 async function preparePage() {
   if (downloading) return;
-  if (!shareAddress()) {
+  const share = parseShare();
+  const problem = shareProblem(share);
+  if (problem) {
     downloadButton.disabled = true;
-    setStatus("Incomplete link: the share address is missing.");
+    setStatus(problem);
     return;
   }
+  if (!hasFilePicker()) {
+    downloadButton.disabled = true;
+    setStatus("Direct disk saving requires desktop Chrome, Edge, or Chromium.");
+    return;
+  }
+  const expectedHash = location.hash;
   downloadButton.disabled = true;
   setStatus("Loading the Tailcat client…");
   try {
     await ensureTailcat();
-    if (!shareAddress()) return;
+    if (location.hash !== expectedHash || downloading) return;
     downloadButton.disabled = false;
-    setStatus("Ready to download the file.");
+    setStatus(`Ready to save ${share.name}.`);
   } catch (error) {
     setStatus(`Could not prepare the download: ${error.message}`);
   }

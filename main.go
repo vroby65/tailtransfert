@@ -26,7 +26,11 @@ func run() error {
 	}
 
 	dialogErr := showLink(ctx, t)
-	cancel()
+	select {
+	case <-t.delivered:
+	default:
+		cancel()
+	}
 	<-t.done
 	if dialogErr != nil {
 		return dialogErr

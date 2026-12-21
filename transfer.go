@@ -2,50 +2,68 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/tailscale/tailcat"
 )
 
+const maxFileSize int64 = 2_000_000_000_000
+
 type share struct {
-	name      string
-	file      io.ReaderAt
-	size      int64
-	sending   atomic.Bool
-	sent      atomic.Int64
-	delivered chan struct{}
+	name         string
+	file         io.ReaderAt
+	size         int64
+	token        string
+	stateMu      sync.Mutex
+	attempt      atomic.Uint64
+	sending      atomic.Bool
+	sent         atomic.Int64
+	transferDone atomic.Bool
+	finished     atomic.Bool
+	finishOnce   sync.Once
+	delivered    chan struct{}
 }
 
 func newShare(name string, file io.ReaderAt, size int64) *share {
-	return &share{name: strings.ToValidUTF8(name, "�"), file: file, size: size, delivered: make(chan struct{})}
+	return &share{
+		name:      strings.ToValidUTF8(name, "�"),
+		file:      file,
+		size:      size,
+		token:     rand.Text(),
+		delivered: make(chan struct{}),
+	}
 }
 
 type progressWriter struct {
 	io.Writer
-	sent *atomic.Int64
+	sent    *atomic.Int64
+	attempt *atomic.Uint64
+	id      uint64
 }
 
 func (w progressWriter) Write(data []byte) (int, error) {
 	n, err := w.Writer.Write(data)
-	w.sent.Add(int64(n))
+	if w.attempt.Load() == w.id {
+		w.sent.Add(int64(n))
+	}
 	return n, err
 }
 
 func (s *share) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && !s.sending.CompareAndSwap(false, true) {
-			http.Error(w, "Share is already in progress.", http.StatusConflict)
-			return
-		}
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": s.name}))
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(s.size, 10))
@@ -54,17 +72,108 @@ func (s *share) handler() http.Handler {
 		if r.Method == http.MethodHead {
 			return
 		}
-		w.Header().Set("Connection", "close")
-		s.sent.Store(0)
-		_, err := io.Copy(progressWriter{w, &s.sent}, io.NewSectionReader(s.file, 0, s.size))
-		if err != nil || s.sent.Load() != s.size || r.Context().Err() != nil || http.NewResponseController(w).Flush() != nil {
-			s.sent.Store(0)
-			s.sending.Store(false)
+		if s.finished.Load() {
+			http.Error(w, "Share is already complete.", http.StatusGone)
 			return
 		}
-		close(s.delivered)
+		if r.Header.Get("Authorization") != "" && !s.authorized(r) {
+			http.Error(w, "Invalid confirmation token.", http.StatusUnauthorized)
+			return
+		}
+		attempt, ok := s.beginAttempt()
+		if !ok {
+			http.Error(w, "Share is already in progress.", http.StatusConflict)
+			return
+		}
+		written, err := io.Copy(progressWriter{w, &s.sent, &s.attempt, attempt}, io.NewSectionReader(s.file, 0, s.size))
+		s.finishAttempt(attempt, err == nil && written == s.size)
+	})
+	mux.HandleFunc("POST /complete", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "Invalid confirmation token.", http.StatusUnauthorized)
+			return
+		}
+		io.Copy(io.Discard, r.Body)
+		if !s.transferDone.Load() {
+			http.Error(w, "No completed download to confirm.", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return
+		}
+		<-r.Context().Done()
+		s.finishConfirmed()
+	})
+	mux.HandleFunc("POST /failed", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "Invalid confirmation token.", http.StatusUnauthorized)
+			return
+		}
+		io.Copy(io.Discard, r.Body)
+		s.invalidateAttempt()
+		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
+}
+
+func (s *share) authorized(r *http.Request) bool {
+	const prefix = "Bearer "
+	authorization := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authorization, prefix) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(authorization[len(prefix):]), []byte(s.token)) == 1
+}
+
+func (s *share) beginAttempt() (uint64, bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.finished.Load() || s.sending.Load() {
+		return 0, false
+	}
+	id := s.attempt.Add(1)
+	s.sending.Store(true)
+	s.sent.Store(0)
+	s.transferDone.Store(false)
+	return id, true
+}
+
+func (s *share) finishAttempt(id uint64, ok bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.finished.Load() || s.attempt.Load() != id {
+		return
+	}
+	if !ok {
+		s.sent.Store(0)
+		s.transferDone.Store(false)
+		s.sending.Store(false)
+		return
+	}
+	s.transferDone.Store(true)
+}
+
+func (s *share) invalidateAttempt() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.finished.Load() {
+		return
+	}
+	s.attempt.Add(1)
+	s.sent.Store(0)
+	s.transferDone.Store(false)
+	s.sending.Store(false)
+}
+
+func (s *share) finishConfirmed() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if !s.transferDone.Load() || s.finished.Load() {
+		return
+	}
+	s.finished.Store(true)
+	s.finishOnce.Do(func() { close(s.delivered) })
 }
 
 type transfer struct {
@@ -75,23 +184,26 @@ type transfer struct {
 }
 
 func startTransfer(ctx context.Context, path string) (*transfer, error) {
+	return startTransferWithTailcat(ctx, path, &tailcat.Server{Logf: func(string, ...any) {}})
+}
+
+func startTransferWithTailcat(ctx context.Context, path string, tunnel *tailcat.Server) (*transfer, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("choose a regular file")
+	if err := checkFile(info); err != nil {
+		return nil, err
 	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	info, err = file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	if err != nil || checkFile(info) != nil {
 		file.Close()
 		return nil, fmt.Errorf("could not read the selected file")
 	}
-	tunnel := &tailcat.Server{Logf: func(string, ...any) {}}
 	startup, endStartup := context.WithTimeout(ctx, 25*time.Second)
 	defer endStartup()
 	listener, err := tunnel.Listen(startup, "tcp", ":80")
@@ -100,9 +212,10 @@ func startTransfer(ctx context.Context, path string) (*transfer, error) {
 		file.Close()
 		return nil, fmt.Errorf("Tailcat connection: %w", err)
 	}
+	s := newShare(info.Name(), file, info.Size())
 	t := &transfer{
-		share:   newShare(info.Name(), file, info.Size()),
-		command: recipientURL(tunnel.TailcatAddr()),
+		share:   s,
+		command: recipientURL(tunnel.TailcatAddr(), s.name, s.token),
 		done:    make(chan struct{}),
 	}
 	server := &http.Server{Handler: t.handler(), ReadHeaderTimeout: 5 * time.Second}
@@ -114,23 +227,48 @@ func startTransfer(ctx context.Context, path string) (*transfer, error) {
 		finished := make(chan error, 1)
 		go func() { finished <- server.Serve(listener) }()
 		select {
-		case <-ctx.Done():
-			t.err = ctx.Err()
-		case t.err = <-finished:
 		case <-t.delivered:
-			closing, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			if err := server.Shutdown(closing); err != nil {
-				t.err = err
-				return
+			t.err = shutdownTransfer(server, tunnel)
+		case t.err = <-finished:
+		case <-ctx.Done():
+			select {
+			case <-t.delivered:
+				t.err = shutdownTransfer(server, tunnel)
+			default:
+				t.err = ctx.Err()
+				server.Close()
 			}
-			// Let Tailcat deliver any bytes still queued in its userspace TCP stack.
-			tunnel.DrainTCP(closing)
 		}
 	}()
 	return t, nil
 }
 
-func recipientURL(address tailcat.Addr) string {
-	return "https://vroby65.github.io/tailtransfert/#" + string(address)
+func shutdownTransfer(server *http.Server, tunnel *tailcat.Server) error {
+	closing, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(closing); err != nil {
+		server.Close()
+		return err
+	}
+	draining, cancelDrain := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelDrain()
+	tunnel.DrainTCP(draining)
+	return nil
+}
+
+func checkFile(info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("choose a regular file")
+	}
+	if info.Size() > maxFileSize {
+		return fmt.Errorf("file is too large (maximum 2 TB)")
+	}
+	return nil
+}
+
+func recipientURL(address tailcat.Addr, name, token string) string {
+	query := url.Values{}
+	query.Set("name", name)
+	query.Set("token", token)
+	return "https://vroby65.github.io/tailtransfert/#" + string(address) + "?" + query.Encode()
 }

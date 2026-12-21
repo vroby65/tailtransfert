@@ -4,7 +4,9 @@ Run `tailtransfert` to open the file picker. After you select a file, the window
 
 Linux requires Zenity and a compatible clipboard manager (`xclip`, `xsel`, or `wl-clipboard`). On Windows and macOS, the application uses native dialogs and the system clipboard.
 
-The recipient opens the link in a browser and selects **Download file** on the page. They do not need to install Tailcat or create an account. The page loads Tailcat’s WebAssembly client from GitHub Pages and saves the file with its original name.
+The recipient opens the link in desktop Chrome, Edge, or Chromium and selects **Choose and save file**. They do not need to install Tailcat or create an account. The page loads Tailcat’s WebAssembly client from GitHub Pages and writes the incoming data directly to the selected file on disk; it does not buffer the file in browser memory. Files up to 2 TB (2,000,000,000,000 bytes) are supported.
+
+The recipient app confirms delivery to the sender only after the file has been closed successfully. Links created by earlier versions, which do not contain the confirmation token, are not supported; create a new link.
 
 The sender ends the share and closes the window after the first completed transfer. Share the link with the recipient because it contains the secret address for accessing the file.
 
