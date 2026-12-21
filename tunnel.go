@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -41,6 +43,50 @@ func runConnector(config, origin string) error {
 func shareLink(public string, key [32]byte) string {
 	fragment := url.Values{"file": {public}, "chiave": {base64.RawURLEncoding.EncodeToString(key[:])}}
 	return receiverPage + "#" + fragment.Encode()
+}
+
+func tunnelProbe() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		// Il DNS locale può conservare la risposta negativa ricevuta prima della pubblicazione.
+		for _, recordType := range []string{"A", "AAAA"} {
+			query := url.Values{"name": {host}, "type": {recordType}}
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://dns.google/resolve?"+query.Encode(), nil)
+			if err != nil {
+				return nil, err
+			}
+			request.Header.Set("Accept", "application/dns-json")
+			response, err := http.DefaultClient.Do(request)
+			if err != nil {
+				return nil, err
+			}
+			var dns struct {
+				Answer []struct{ Data string }
+			}
+			err = json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&dns)
+			response.Body.Close()
+			if err != nil || response.StatusCode != http.StatusOK {
+				continue
+			}
+			for _, answer := range dns.Answer {
+				if net.ParseIP(answer.Data) != nil {
+					dialer := net.Dialer{Timeout: 1500 * time.Millisecond}
+					if connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(answer.Data, port)); err == nil {
+						return connection, nil
+					}
+				}
+			}
+		}
+		return nil, errors.New("il DNS pubblico non ha ancora un indirizzo raggiungibile per il tunnel")
+	}
+	return &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func (p *panel) tunnel(file *sharedFile) error {
@@ -103,7 +149,7 @@ func (p *panel) tunnel(file *sharedFile) error {
 		connectorErr = cmd.Wait()
 	}()
 	defer func() { cancel(); <-done }()
-	startup, endStartup := context.WithTimeout(ctx, 55*time.Second)
+	startup, endStartup := context.WithTimeout(ctx, 70*time.Second)
 	defer endStartup()
 	var address string
 	select {
@@ -117,7 +163,8 @@ func (p *panel) tunnel(file *sharedFile) error {
 	p.mu.Lock()
 	p.state.Phase = "opening"
 	p.mu.Unlock()
-	client := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := tunnelProbe()
+	defer client.CloseIdleConnections()
 	for startup.Err() == nil {
 		request, err := http.NewRequestWithContext(startup, http.MethodHead, address, nil)
 		if err != nil {

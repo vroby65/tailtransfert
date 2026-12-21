@@ -2,6 +2,8 @@
 
 Apri l’eseguibile della tua piattaforma e scegli il file nel pannello del browser. Da terminale puoi passare il percorso direttamente.
 
+[Scarica la release per Linux, Windows o macOS](https://github.com/vroby65/tailtransfert/releases/latest).
+
 ```bash
 tailtransfert "nome del file.pdf"
 ```
