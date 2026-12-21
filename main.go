@@ -26,12 +26,13 @@ import (
 var panelHTML []byte
 
 type panelState struct {
-	Phase string `json:"phase"`
-	Name  string `json:"name"`
-	URL   string `json:"url"`
-	Error string `json:"error"`
-	Size  int64  `json:"size"`
-	Sent  int64  `json:"sent"`
+	Phase            string `json:"phase"`
+	Name             string `json:"name"`
+	URL              string `json:"url"`
+	AuthorizationURL string `json:"authorizationUrl"`
+	Error            string `json:"error"`
+	Size             int64  `json:"size"`
+	Sent             int64  `json:"sent"`
 }
 
 type panel struct {
@@ -59,27 +60,8 @@ func (p *panel) begin(name string, size int64) bool {
 func (p *panel) fail(err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.state = panelState{Phase: "error", Error: err.Error(), Name: p.state.Name}
+	p.state = panelState{Phase: "error", Error: err.Error(), Name: p.state.Name, AuthorizationURL: p.state.AuthorizationURL}
 	p.file = nil
-}
-
-func (p *panel) openWithRetry(pause time.Duration, open func() error) error {
-	err := open()
-	if !errors.Is(err, errQuickTunnelRateLimited) {
-		return err
-	}
-	p.mu.Lock()
-	p.state.Phase = "rateLimited"
-	p.mu.Unlock()
-	select {
-	case <-p.ctx.Done():
-		return p.ctx.Err()
-	case <-time.After(pause):
-	}
-	p.mu.Lock()
-	p.state.Phase = "connecting"
-	p.mu.Unlock()
-	return open()
 }
 
 func (p *panel) publish(source *os.File, name string, size int64, temporary bool) {
@@ -94,7 +76,7 @@ func (p *panel) publish(source *os.File, name string, size int64, temporary bool
 	p.file = file
 	p.state.Phase = "connecting"
 	p.mu.Unlock()
-	if err := p.openWithRetry(time.Minute, func() error { return p.tunnel(file) }); err != nil && p.ctx.Err() == nil {
+	if err := p.tunnel(file); err != nil && p.ctx.Err() == nil {
 		p.fail(err)
 	}
 }
@@ -202,9 +184,6 @@ func openBrowser(address string) {
 }
 
 func run(args []string) error {
-	if len(args) == 3 && args[0] == "--connector" {
-		return runConnector(args[1], args[2])
-	}
 	if len(args) > 0 && args[0] == "--help" {
 		fmt.Println("Uso: tailtransfert [file]\nSenza argomenti apre il selettore nel browser.")
 		return nil

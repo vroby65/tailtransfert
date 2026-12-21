@@ -16,7 +16,7 @@ self.addEventListener('message', event => {
   let url;
   try { url = new URL(ciphertext); } catch {}
   if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || typeof key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(key) ||
-      !url || url.protocol !== 'https:' || !/^[a-z0-9-]+\.trycloudflare\.com$/.test(url.hostname) ||
+      !url || url.protocol !== 'https:' || !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.){2,}ts\.net$/.test(url.hostname) ||
       url.username || url.password || url.port || url.search || url.hash || !/^\/d\/[A-Z2-7]{26}$/.test(url.pathname)) {
     port.postMessage({type: 'error', message: 'Link Tailtransfert non valido.'});
     port.close();

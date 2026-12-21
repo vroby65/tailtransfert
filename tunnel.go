@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -15,44 +15,156 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
-
-	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
-	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
-	"github.com/cloudflare/cloudflared/cmd/cloudflared/updater"
-	"github.com/urfave/cli/v2"
 )
 
 const receiverPage = "https://vroby65.github.io/tailtransfert/"
 
-var (
-	tunnelHost                = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com\b`)
-	provisioningStatus        = regexp.MustCompile(`quick tunnel provisioning failed with status ([0-9]{3})\b`)
-	errQuickTunnelRateLimited = errors.New("Cloudflare limita temporaneamente la creazione dei tunnel (HTTP 429). Attendi qualche minuto prima di riprovare.")
-)
-
-func quickTunnelProvisioningError(line string) error {
-	match := provisioningStatus.FindStringSubmatch(line)
-	if match == nil {
-		return nil
-	}
-	if match[1] == "429" {
-		return errQuickTunnelRateLimited
-	}
-	return fmt.Errorf("Cloudflare ha rifiutato l'apertura del tunnel (HTTP %s)", match[1])
+type tailscaleStatus struct {
+	BackendState string `json:"BackendState"`
+	Self         struct {
+		DNSName string `json:"DNSName"`
+	} `json:"Self"`
 }
 
-// Run the official connector in a child of the same executable.
-func runConnector(config, origin string) error {
-	info := cliutil.GetBuildInfo("", "2026.12.2")
-	tunnel.Init(info, make(chan struct{}))
-	updater.Init(info)
-	app := cli.App{Name: "cloudflared", Commands: tunnel.Commands()}
-	os.Setenv("QUIC_GO_DISABLE_ECN", "1")
-	return app.Run([]string{"cloudflared", "tunnel", "--config", config,
-		"--no-autoupdate", "--url", origin})
+func tailscaleExecutable() (string, error) {
+	if executable, err := exec.LookPath("tailscale"); err == nil {
+		return executable, nil
+	}
+	var candidates []string
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = []string{
+			"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+			filepath.Join(os.Getenv("HOME"), "Applications", "Tailscale.app", "Contents", "MacOS", "Tailscale"),
+		}
+	case "windows":
+		for _, base := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)")} {
+			if base != "" {
+				candidates = append(candidates, filepath.Join(base, "Tailscale", "tailscale.exe"))
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("Tailscale non è installato sul PC mittente. Installalo, accedi e riprova.")
+}
+
+func validTailscaleHostname(hostname string) bool {
+	labels := strings.Split(hostname, ".")
+	if len(labels) < 4 || labels[len(labels)-2] != "ts" || labels[len(labels)-1] != "net" {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, character := range label {
+			if character != '-' && (character < 'a' || character > 'z') && (character < '0' || character > '9') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func tailscaleName(ctx context.Context) (string, string, error) {
+	executable, err := tailscaleExecutable()
+	if err != nil {
+		return "", "", err
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	command := exec.CommandContext(statusCtx, executable, "status", "--json")
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		return "", "", errors.New("Tailscale non risponde. Avvialo e accedi all'account sul PC mittente.")
+	}
+	var status tailscaleStatus
+	if err := json.Unmarshal(stdout.Bytes(), &status); err != nil {
+		return "", "", errors.New("Tailscale ha restituito uno stato non valido.")
+	}
+	if status.BackendState != "Running" {
+		return "", "", errors.New("Tailscale non è connesso. Apri Tailscale, accedi e autorizza questo dispositivo.")
+	}
+	hostname := strings.ToLower(strings.TrimSuffix(status.Self.DNSName, "."))
+	if !validTailscaleHostname(hostname) {
+		return "", "", errors.New("Tailscale non ha un nome MagicDNS valido. Abilita MagicDNS e HTTPS per il tailnet.")
+	}
+	return executable, hostname, nil
+}
+
+func funnelArgs(route, target string) []string {
+	return []string{"funnel", "--yes", "--https=443", "--set-path=" + route, target}
+}
+
+func funnelOffArgs(route string) []string {
+	return []string{"funnel", "--https=443", "--set-path=" + route, "off"}
+}
+
+func deactivateFunnel(executable, route string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, executable, funnelOffArgs(route)...).Run()
+}
+
+type funnelOutput struct {
+	mu     sync.Mutex
+	buffer []byte
+	found  bool
+	onURL  func(string)
+}
+
+func (o *funnelOutput) Write(data []byte) (int, error) {
+	o.mu.Lock()
+	o.buffer = append(o.buffer, data...)
+	var authorization string
+	if !o.found {
+		if authorization = authorizationURL(string(o.buffer)); authorization != "" {
+			o.found = true
+		}
+	}
+	if len(o.buffer) > 8192 {
+		o.buffer = append(o.buffer[:0], o.buffer[len(o.buffer)-8192:]...)
+	}
+	o.mu.Unlock()
+	if authorization != "" && o.onURL != nil {
+		o.onURL(authorization)
+	}
+	return len(data), nil
+}
+
+func (o *funnelOutput) tail(limit int) string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	data := o.buffer
+	if len(data) > limit {
+		data = data[len(data)-limit:]
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func authorizationURL(output string) string {
+	lines := strings.Split(output, "\n")
+	for _, line := range lines[:len(lines)-1] {
+		address := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		parsed, err := url.Parse(address)
+		if err == nil && parsed.Scheme == "https" && parsed.Host != "" {
+			return address
+		}
+	}
+	return ""
 }
 
 func shareLink(public string, key [32]byte) string {
@@ -70,7 +182,7 @@ func tunnelProbe() *http.Client {
 		if err != nil {
 			return nil, err
 		}
-		// Il DNS locale può conservare la risposta negativa ricevuta prima della pubblicazione.
+		// Il DNS locale può conservare una risposta negativa o risolvere il nome verso la LAN Tailscale.
 		for _, recordType := range []string{"A", "AAAA"} {
 			query := url.Values{"name": {host}, "type": {recordType}}
 			request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://dns.google/resolve?"+query.Encode(), nil)
@@ -99,7 +211,7 @@ func tunnelProbe() *http.Client {
 				}
 			}
 		}
-		return nil, errors.New("il DNS pubblico non ha ancora un indirizzo raggiungibile per il tunnel")
+		return nil, errors.New("il DNS pubblico non ha ancora un indirizzo raggiungibile per il Funnel")
 	}
 	return &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -110,89 +222,67 @@ func (p *panel) tunnel(file *sharedFile) error {
 		return err
 	}
 	receiverOrigin := receiver.Scheme + "://" + receiver.Host
+	executable, hostname, err := tailscaleName(p.ctx)
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
 	route := "/d/" + rand.Text()
-	server := &http.Server{Handler: file.handler(route, receiverOrigin), ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{Handler: file.handler("/{$}", receiverOrigin), ReadHeaderTimeout: 5 * time.Second}
 	defer server.Close()
 	go server.Serve(listener)
-	work, err := os.MkdirTemp("", "tailtransfert-tunnel-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(work)
-	config := filepath.Join(work, "cloudflared.yml")
-	if err := os.WriteFile(config, []byte("loglevel: info\n"), 0600); err != nil {
-		return err
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
 	ctx, cancel := context.WithCancel(p.ctx)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, "--connector", config, "http://"+listener.Addr().String())
-	output, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	ready, done := make(chan string, 1), make(chan struct{})
-	var connectorErr error
-	go func() {
-		defer close(done)
-		var host string
-		var provisioningErr error
-		registered, announced := false, false
-		scan := bufio.NewScanner(output)
-		for scan.Scan() {
-			line := scan.Text()
-			if err := quickTunnelProvisioningError(line); err != nil {
-				provisioningErr = err
-			}
-			if host == "" {
-				host = tunnelHost.FindString(line)
-			}
-			registered = registered || strings.Contains(line, "Registered tunnel connection")
-			if host != "" && registered && !announced {
-				ready <- host
-				announced = true
-			}
-		}
-		connectorErr = cmd.Wait()
-		if provisioningErr != nil {
-			connectorErr = provisioningErr
-		}
-	}()
-	defer func() { cancel(); <-done }()
-	startup, endStartup := context.WithTimeout(ctx, 70*time.Second)
-	defer endStartup()
-	var address string
-	select {
-	case host := <-ready:
-		address = host + route
-	case <-done:
-		if connectorErr == nil {
-			return errors.New("Cloudflare ha chiuso il tunnel durante l'avvio")
-		}
-		return fmt.Errorf("apertura del tunnel: %w", connectorErr)
-	case <-startup.Done():
-		return errors.New("Cloudflare non ha aperto il tunnel HTTPS")
-	}
 	p.mu.Lock()
 	p.state.Phase = "opening"
 	p.mu.Unlock()
+	authorized := make(chan struct{}, 1)
+	output := &funnelOutput{onURL: func(address string) {
+		p.mu.Lock()
+		if p.state.Phase == "opening" {
+			p.state.Phase, p.state.AuthorizationURL = "authorizing", address
+		}
+		p.mu.Unlock()
+		openBrowser(address)
+		authorized <- struct{}{}
+	}}
+	command := exec.CommandContext(ctx, executable, funnelArgs(route, "http://"+listener.Addr().String())...)
+	command.Stdout = output
+	command.Stderr = output
+	if err := command.Start(); err != nil {
+		cancel()
+		return err
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = command.Wait()
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			command.Process.Kill()
+			<-done
+		}
+		deactivateFunnel(executable, route)
+	}()
+	startup := time.NewTimer(70 * time.Second)
+	defer startup.Stop()
+	startupExpired := startup.C
+	address := "https://" + hostname + route
 	client := tunnelProbe()
 	defer client.CloseIdleConnections()
-	for startup.Err() == nil {
-		request, err := http.NewRequestWithContext(startup, http.MethodHead, address, nil)
+	for {
+		requestCtx, cancelRequest := context.WithTimeout(ctx, 6*time.Second)
+		request, err := http.NewRequestWithContext(requestCtx, http.MethodHead, address, nil)
 		if err != nil {
+			cancelRequest()
 			return err
 		}
 		request.Header.Set("Origin", receiverOrigin)
@@ -200,23 +290,36 @@ func (p *panel) tunnel(file *sharedFile) error {
 		if err == nil {
 			response.Body.Close()
 			if response.StatusCode == http.StatusOK && response.Header.Get("Content-Type") == wireType && response.Header.Get("Access-Control-Allow-Origin") == receiverOrigin {
+				cancelRequest()
 				p.mu.Lock()
-				p.state.Phase, p.state.URL = "ready", shareLink(address, file.key)
+				p.state.Phase, p.state.URL, p.state.AuthorizationURL = "ready", shareLink(address, file.key), ""
 				p.mu.Unlock()
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-done:
-					return errors.New("il tunnel Cloudflare si è chiuso")
+					return errors.New("Tailscale ha chiuso il Funnel")
 				}
 			}
 		}
+		cancelRequest()
 		select {
+		case <-authorized:
+			startupExpired = nil
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-done:
-			return errors.New("il tunnel Cloudflare si è chiuso")
-		case <-startup.Done():
+			message := output.tail(500)
+			if message != "" {
+				return fmt.Errorf("apertura del Funnel: %s", message)
+			}
+			if waitErr != nil {
+				return fmt.Errorf("apertura del Funnel: %w", waitErr)
+			}
+			return errors.New("Tailscale ha chiuso il Funnel durante l'avvio")
+		case <-startupExpired:
+			return errors.New("Tailscale non ha aperto il Funnel entro 70 secondi. Verifica di aver autorizzato Funnel nel browser.")
 		case <-time.After(time.Second):
 		}
 	}
-	return errors.New("il link HTTPS cifrato non risponde")
 }

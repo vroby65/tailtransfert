@@ -13,6 +13,7 @@
   button { padding: .5rem .75rem; cursor: pointer; }
   .link { display: flex; flex-wrap: wrap; gap: .5rem; }
   .link input { flex: 1; min-width: 12rem; padding: .5rem; }
+  #authorization a { overflow-wrap: anywhere; }
   progress { width: 100%; margin-top: 1rem; }
   output { display: block; min-height: 1.5em; margin: .75rem 0; }
 </style>
@@ -24,6 +25,9 @@
   </div>
   <p id="filename" hidden></p>
   <p id="status" role="status">Scegli un file.</p>
+  <p id="authorization" hidden>
+    <a id="authorization-link" target="_blank" rel="noopener noreferrer">Apri autorizzazione Tailscale</a>
+  </p>
   <section id="sharing" hidden>
     <div class="link">
       <input id="url" type="text" readonly aria-label="Indirizzo HTTPS">
@@ -43,8 +47,8 @@
   const copy = element('copy');
   const stop = element('stop');
   const messages = {
-    preparing: 'Apro il file…', connecting: 'Connessione a Cloudflare…',
-    rateLimited: 'Cloudflare limita le nuove connessioni (HTTP 429). Riprovo dopo un minuto…',
+    preparing: 'Apro il file…', connecting: 'Connessione a Tailscale…',
+    authorizing: 'Autorizza Tailscale nel browser…',
     opening: 'Attendo che il link HTTPS sia raggiungibile…',
     ready: 'In attesa di un download.', sending: 'Download in corso.',
     sent: 'Download inviato.', interrupted: 'Download interrotto.'
@@ -61,6 +65,8 @@
     element('filename').textContent = state.name;
     element('filename').hidden = !state.name;
     status.textContent = state.error || messages[state.phase] || 'Scegli un file.';
+    element('authorization').hidden = !state.authorizationUrl;
+    if (state.authorizationUrl) element('authorization-link').href = state.authorizationUrl;
     element('sharing').hidden = !state.url;
     copy.disabled = !state.url;
     if (link.value !== state.url) link.value = state.url;

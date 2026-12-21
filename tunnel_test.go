@@ -1,59 +1,100 @@
 package main
 
 import (
-	"context"
-	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
 	"testing"
-	"time"
 )
 
-func TestQuickTunnelProvisioningError(t *testing.T) {
-	limited := "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"
-	if got := quickTunnelProvisioningError(limited); !errors.Is(got, errQuickTunnelRateLimited) {
-		t.Fatalf("limite di apertura ignorato: %v", got)
+func TestFunnelCommands(t *testing.T) {
+	if got, want := funnelArgs("/d/ABCDEFGHIJKLMNOPQRSTUVWXYZ", "http://127.0.0.1:4321"), []string{
+		"funnel", "--yes", "--https=443", "--set-path=/d/ABCDEFGHIJKLMNOPQRSTUVWXYZ", "http://127.0.0.1:4321",
+	}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("comando Funnel errato: %v", got)
 	}
-	if got := quickTunnelProvisioningError("quick tunnel provisioning failed with status 503"); got == nil || errors.Is(got, errQuickTunnelRateLimited) {
-		t.Fatalf("errore 503 classificato male: %v", got)
-	}
-	if got := quickTunnelProvisioningError("INF Registered tunnel connection"); got != nil {
-		t.Fatalf("log informativo interpretato come errore: %v", got)
+	if got, want := funnelOffArgs("/d/ABCDEFGHIJKLMNOPQRSTUVWXYZ"), []string{
+		"funnel", "--https=443", "--set-path=/d/ABCDEFGHIJKLMNOPQRSTUVWXYZ", "off",
+	}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("comando di revoca errato: %v", got)
 	}
 }
 
-func TestRetryQuickTunnel(t *testing.T) {
-	p := &panel{ctx: context.Background(), state: panelState{Name: "prova.txt", Phase: "connecting"}}
-	attempts := 0
-	err := p.openWithRetry(0, func() error {
-		attempts++
-		if attempts == 1 {
-			return errQuickTunnelRateLimited
+func TestAuthorizationURL(t *testing.T) {
+	var opened []string
+	output := &funnelOutput{onURL: func(address string) { opened = append(opened, address) }}
+	for _, chunk := range []string{
+		"Per abilitare Funnel consulta https://tailscale.com/kb/1223/funnel\n   https://",
+		"login.tailscale.com/f/funnel?node=n123\n",
+		"https://example.com/altro\n",
+	} {
+		if _, err := output.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	})
-	if err != nil || attempts != 2 || p.state.Name != "prova.txt" || p.state.Phase != "connecting" {
-		t.Fatalf("riprova fallita: tentativi=%d, stato=%+v, errore=%v", attempts, p.state, err)
 	}
-	attempts = 0
-	err = p.openWithRetry(0, func() error {
-		attempts++
-		return errQuickTunnelRateLimited
-	})
-	if attempts != 2 || !errors.Is(err, errQuickTunnelRateLimited) {
-		t.Fatalf("riprova non limitata: tentativi=%d, errore=%v", attempts, err)
+	want := []string{"https://login.tailscale.com/f/funnel?node=n123"}
+	if !reflect.DeepEqual(opened, want) {
+		t.Fatalf("URL di autorizzazione errato: %v", opened)
 	}
 }
 
-func TestCancelQuickTunnelRetry(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	p := &panel{ctx: ctx}
-	attempts := 0
-	err := p.openWithRetry(time.Minute, func() error {
-		attempts++
-		cancel()
-		return errQuickTunnelRateLimited
-	})
-	if attempts != 1 || !errors.Is(err, context.Canceled) {
-		t.Fatalf("secondo tentativo dopo la chiusura: tentativi=%d, errore=%v", attempts, err)
+func TestAuthorizationURLWaitsForWhitespace(t *testing.T) {
+	opened := false
+	output := &funnelOutput{onURL: func(string) { opened = true }}
+	output.Write([]byte("https://login.tailscale.com/f/funnel?node=n123"))
+	if opened {
+		t.Fatal("URL incompleto aperto prima della fine della riga")
+	}
+	output.Write([]byte("\n"))
+	if !opened {
+		t.Fatal("URL di autorizzazione completo non aperto")
+	}
+}
+
+func TestDeactivateFunnel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("lo script finto richiede una shell Unix")
+	}
+	directory := t.TempDir()
+	arguments := filepath.Join(directory, "args")
+	executable := filepath.Join(directory, "tailscale")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TAILTRANSFERT_ARGS_FILE\"\n"
+	if err := os.WriteFile(executable, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAILTRANSFERT_ARGS_FILE", arguments)
+	route := "/d/ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	deactivateFunnel(executable, route)
+	data, err := os.ReadFile(arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Split(strings.TrimSpace(string(data)), "\n"), funnelOffArgs(route); !reflect.DeepEqual(got, want) {
+		t.Fatalf("revoca automatica errata: %v", got)
+	}
+}
+
+func TestValidTailscaleHostname(t *testing.T) {
+	for _, hostname := range []string{
+		"pc.tail1234.ts.net",
+		"pc.personale.ts.net",
+	} {
+		if !validTailscaleHostname(hostname) {
+			t.Errorf("nome Tailscale valido rifiutato: %q", hostname)
+		}
+	}
+	for _, hostname := range []string{
+		"",
+		"ts.net",
+		"pc.ts.net",
+		"pc.trycloudflare.com",
+		"pc.bad_label.ts.net",
+		"-pc.tail1234.ts.net",
+	} {
+		if validTailscaleHostname(hostname) {
+			t.Errorf("nome non Tailscale accettato: %q", hostname)
+		}
 	}
 }
