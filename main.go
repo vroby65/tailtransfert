@@ -2,247 +2,162 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
-	"os/signal"
-	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
+
+	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/bubbles/filepicker"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/dustin/go-humanize"
 )
 
-//go:embed panel.html
-var panelHTML []byte
-
-type panelState struct {
-	Phase            string `json:"phase"`
-	Name             string `json:"name"`
-	URL              string `json:"url"`
-	AuthorizationURL string `json:"authorizationUrl"`
-	Error            string `json:"error"`
-	Size             int64  `json:"size"`
-	Sent             int64  `json:"sent"`
+type readyMsg struct {
+	transfer *transfer
+	err      error
 }
 
-type panel struct {
-	ctx    context.Context
-	stop   context.CancelFunc
-	origin string
-	mu     sync.Mutex
-	work   sync.WaitGroup
-	state  panelState
-	file   *sharedFile
+type finishedMsg struct{ err error }
+type clipboardMsg struct{ err error }
+type tickMsg struct{}
+
+type model struct {
+	ctx      context.Context
+	picker   filepicker.Model
+	opening  bool
+	transfer *transfer
+	message  string
+	finished bool
+	err      error
 }
 
-func (p *panel) begin(name string, size int64) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.ctx.Err() != nil || (p.state.Phase != "" && p.state.Phase != "error") {
-		return false
-	}
-	p.state = panelState{Phase: "preparing", Name: name, Size: size}
-	p.file = nil
-	p.work.Add(1)
-	return true
+func (m model) Init() tea.Cmd { return m.picker.Init() }
+
+func tick() tea.Cmd {
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
-func (p *panel) fail(err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.state = panelState{Phase: "error", Error: err.Error(), Name: p.state.Name, AuthorizationURL: p.state.AuthorizationURL}
-	p.file = nil
-}
-
-func (p *panel) publish(source *os.File, name string, size int64, temporary bool) {
-	defer p.work.Done()
-	if temporary {
-		defer os.Remove(source.Name())
-	}
-	defer source.Close()
-	file := &sharedFile{name: name, size: size, source: source}
-	rand.Read(file.key[:])
-	p.mu.Lock()
-	p.file = file
-	p.state.Phase = "connecting"
-	p.mu.Unlock()
-	if err := p.tunnel(file); err != nil && p.ctx.Err() == nil {
-		p.fail(err)
-	}
-}
-
-func (p *panel) selectFile(w http.ResponseWriter, r *http.Request) {
-	name, err := url.PathUnescape(r.Header.Get("X-File-Name"))
-	if err != nil || name == "" || r.ContentLength < 0 {
-		http.Error(w, "File non valido", http.StatusBadRequest)
-		return
-	}
-	if !p.begin(name, r.ContentLength) {
-		http.Error(w, "Una condivisione è già aperta", http.StatusConflict)
-		return
-	}
-	file, err := os.CreateTemp("", "tailtransfert-file-*")
-	if err == nil {
-		var size int64
-		size, err = io.Copy(file, r.Body)
-		if err == nil && size != r.ContentLength {
-			err = io.ErrUnexpectedEOF
-		}
-	}
-	if err != nil {
-		if file != nil {
-			file.Close()
-			os.Remove(file.Name())
-		}
-		p.fail(fmt.Errorf("lettura del file: %w", err))
-		p.work.Done()
-		http.Error(w, "Impossibile leggere il file", http.StatusBadRequest)
-		return
-	}
-	go p.publish(file, name, r.ContentLength, true)
-	w.WriteHeader(http.StatusAccepted)
-}
-
-func (p *panel) snapshot() panelState {
-	p.mu.Lock()
-	state, file := p.state, p.file
-	p.mu.Unlock()
-	if state.Phase == "ready" {
-		if progress := file.latest.Load(); progress != nil {
-			state.Sent = progress.sent.Load()
-			switch progress.state.Load() {
-			case sent:
-				state.Sent = state.Size
-				state.Phase = "sent"
-			case interrupted:
-				state.Phase = "interrupted"
-			default:
-				state.Phase = "sending"
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.picker.SetHeight(max(1, msg.Height-8))
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "esc", "ctrl+c", "q":
+			return m, tea.Quit
+		case "c":
+			if m.transfer != nil {
+				return m, func() tea.Msg { return clipboardMsg{clipboard.WriteAll(m.transfer.command)} }
 			}
 		}
-	}
-	return state
-}
-
-func (p *panel) handler(prefix string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+prefix+"{$}", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
-		w.Write(panelHTML)
-	})
-	mux.HandleFunc("GET "+prefix+"state", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(p.snapshot())
-	})
-	mux.HandleFunc("POST "+prefix+"share", p.selectFile)
-	mux.HandleFunc("POST "+prefix+"stop", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-		http.NewResponseController(w).Flush()
-		p.stop()
-	})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if "http://"+r.Host != p.origin || (r.Method == http.MethodPost && r.Header.Get("Origin") != p.origin) {
-			http.Error(w, "Accesso consentito solo dal pannello locale", http.StatusForbidden)
-			return
+	case readyMsg:
+		m.opening = false
+		if msg.err != nil {
+			m.message = msg.err.Error()
+			return m, nil
 		}
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		mux.ServeHTTP(w, r)
-	})
-}
-
-func openBrowser(address string) {
-	var command *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		command = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", address)
-	case "darwin":
-		command = exec.Command("open", address)
-	case "linux":
-		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-			return
+		m.transfer = msg.transfer
+		return m, tea.Batch(
+			tea.Printf("Comando per il destinatario\n%s", msg.transfer.command),
+			func() tea.Msg { <-msg.transfer.done; return finishedMsg{msg.transfer.err} },
+			tick(),
+		)
+	case clipboardMsg:
+		m.message = "Comando copiato negli appunti."
+		if msg.err != nil {
+			m.message = "Appunti non disponibili. Seleziona il comando con il mouse."
 		}
-		command = exec.Command("xdg-open", address)
-	default:
-		return
+		return m, nil
+	case tickMsg:
+		return m, tick()
+	case finishedMsg:
+		m.finished, m.err = true, msg.err
+		return m, tea.Quit
 	}
-	if command.Start() == nil {
-		go command.Wait()
+	if m.opening || m.transfer != nil {
+		return m, nil
 	}
+	var cmd tea.Cmd
+	m.picker, cmd = m.picker.Update(msg)
+	if selected, path := m.picker.DidSelectFile(msg); selected {
+		m.opening, m.message = true, ""
+		return m, func() tea.Msg {
+			transfer, err := startTransfer(m.ctx, path)
+			return readyMsg{transfer, err}
+		}
+	}
+	return m, cmd
 }
 
-func run(args []string) error {
-	if len(args) > 0 && args[0] == "--help" {
-		fmt.Println("Uso: tailtransfert [file]\nSenza argomenti apre il selettore nel browser.")
-		return nil
+func (m model) View() string {
+	if m.finished {
+		return ""
 	}
-	if len(args) > 0 && args[0] == "--" {
-		args = args[1:]
+	if m.opening {
+		return "Tailtransfert\n\nApro la condivisione Tailcat…\n\nEsc annulla."
 	}
-	if len(args) > 1 {
-		return errors.New("specifica un solo file (usa le virgolette se il nome contiene spazi)")
+	if t := m.transfer; t != nil {
+		status, percent := "In attesa del destinatario…", 0
+		amount := t.sent.Load()
+		if t.size > 0 {
+			percent = int(100 * float64(amount) / float64(t.size))
+		}
+		if t.sending.Load() {
+			status = "Trasferimento in corso…"
+		}
+		select {
+		case <-t.delivered:
+			status, percent = "File inviato. Chiudo la condivisione…", 100
+		default:
+		}
+		filled := percent / 5
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", 20-filled)
+		return fmt.Sprintf("\n%q\n%s\n%s %3d%%  ·  %s / %s\n\n[c] Copia comando    [Esc] Annulla\n%s", t.name, status, bar, percent, humanize.IBytes(uint64(amount)), humanize.IBytes(uint64(t.size)), m.message)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	return fmt.Sprintf("Tailtransfert\n\nScegli un file da condividere\n%q\n\n%s\n↑ ↓ Scorri    Invio Apri o scegli    ← Indietro    Esc Esci\n%s", m.picker.CurrentDirectory, m.picker.View(), m.message)
+}
+
+func run() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	picker := filepicker.New()
+	picker.ShowPermissions = false
+	picker.AutoHeight = false
+	picker.SetHeight(12)
+	if dir, err := os.Getwd(); err == nil {
+		picker.CurrentDirectory = dir
+	}
+	result, err := tea.NewProgram(model{ctx: ctx, picker: picker}).Run()
+	cancel()
 	if err != nil {
+		if errors.Is(err, tea.ErrProgramKilled) {
+			return nil
+		}
 		return err
 	}
-	defer listener.Close()
-	origin := "http://" + listener.Addr().String()
-	prefix := "/" + rand.Text() + "/"
-	p := &panel{ctx: ctx, stop: stop, origin: origin}
-	if len(args) == 1 {
-		file, err := os.Open(args[0])
-		if err != nil {
-			return err
-		}
-		info, err := file.Stat()
-		if err != nil || !info.Mode().IsRegular() {
-			file.Close()
-			return errors.New("indica un file leggibile")
-		}
-		name := filepath.Base(args[0])
-		if !p.begin(name, info.Size()) {
-			file.Close()
-			return ctx.Err()
-		}
-		go p.publish(file, name, info.Size(), false)
+	m := result.(model)
+	if m.transfer != nil {
+		<-m.transfer.done
 	}
-	server := &http.Server{Handler: p.handler(prefix), ReadHeaderTimeout: 5 * time.Second}
-	address := origin + prefix
-	fmt.Println(address)
-	openBrowser(address)
-	result := make(chan error, 1)
-	go func() { result <- server.Serve(listener) }()
-	select {
-	case <-ctx.Done():
-	case err = <-result:
-		stop()
+	if m.finished && m.err == nil {
+		fmt.Println("Trasferimento completato. Condivisione chiusa.")
 	}
-	server.Close()
-	// Attende i trasferimenti già registrati prima di uscire.
-	p.mu.Lock()
-	p.mu.Unlock()
-	p.work.Wait()
-	return err
+	return m.err
 }
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "tailtransfert:", strings.TrimSpace(err.Error()))
+	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
+		fmt.Println("Uso: tailtransfert")
+		return
+	}
+	if len(os.Args) > 1 {
+		fmt.Fprintln(os.Stderr, "Uso: tailtransfert")
+		os.Exit(2)
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "tailtransfert:", err)
 		os.Exit(1)
 	}
 }
