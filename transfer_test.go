@@ -259,6 +259,25 @@ func TestFileSizeLimit(t *testing.T) {
 	}
 }
 
+func TestSentPercent(t *testing.T) {
+	for _, test := range []struct {
+		sent int64
+		size int64
+		want int
+	}{
+		{sent: 0, size: 10, want: 0},
+		{sent: 5, size: 10, want: 50},
+		{sent: 9, size: 10, want: 90},
+		{sent: 10, size: 10, want: 100},
+		{sent: 11, size: 10, want: 100},
+		{sent: 0, size: 0, want: 100},
+	} {
+		if got := sentPercent(test.sent, test.size); got != test.want {
+			t.Fatalf("sentPercent(%d, %d) = %d, atteso %d", test.sent, test.size, got, test.want)
+		}
+	}
+}
+
 func TestLargeTransferOverTailcat(t *testing.T) {
 	data := make([]byte, 8<<20)
 	for i := range data {
