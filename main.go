@@ -59,8 +59,27 @@ func (p *panel) begin(name string, size int64) bool {
 func (p *panel) fail(err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.state = panelState{Phase: "error", Error: err.Error()}
+	p.state = panelState{Phase: "error", Error: err.Error(), Name: p.state.Name}
 	p.file = nil
+}
+
+func (p *panel) openWithRetry(pause time.Duration, open func() error) error {
+	err := open()
+	if !errors.Is(err, errQuickTunnelRateLimited) {
+		return err
+	}
+	p.mu.Lock()
+	p.state.Phase = "rateLimited"
+	p.mu.Unlock()
+	select {
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	case <-time.After(pause):
+	}
+	p.mu.Lock()
+	p.state.Phase = "connecting"
+	p.mu.Unlock()
+	return open()
 }
 
 func (p *panel) publish(source *os.File, name string, size int64, temporary bool) {
@@ -75,7 +94,7 @@ func (p *panel) publish(source *os.File, name string, size int64, temporary bool
 	p.file = file
 	p.state.Phase = "connecting"
 	p.mu.Unlock()
-	if err := p.tunnel(file); err != nil && p.ctx.Err() == nil {
+	if err := p.openWithRetry(time.Minute, func() error { return p.tunnel(file) }); err != nil && p.ctx.Err() == nil {
 		p.fail(err)
 	}
 }

@@ -27,7 +27,22 @@ import (
 
 const receiverPage = "https://vroby65.github.io/tailtransfert/"
 
-var tunnelHost = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com\b`)
+var (
+	tunnelHost                = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com\b`)
+	provisioningStatus        = regexp.MustCompile(`quick tunnel provisioning failed with status ([0-9]{3})\b`)
+	errQuickTunnelRateLimited = errors.New("Cloudflare limita temporaneamente la creazione dei tunnel (HTTP 429). Attendi qualche minuto prima di riprovare.")
+)
+
+func quickTunnelProvisioningError(line string) error {
+	match := provisioningStatus.FindStringSubmatch(line)
+	if match == nil {
+		return nil
+	}
+	if match[1] == "429" {
+		return errQuickTunnelRateLimited
+	}
+	return fmt.Errorf("Cloudflare ha rifiutato l'apertura del tunnel (HTTP %s)", match[1])
+}
 
 // Run the official connector in a child of the same executable.
 func runConnector(config, origin string) error {
@@ -133,10 +148,14 @@ func (p *panel) tunnel(file *sharedFile) error {
 	go func() {
 		defer close(done)
 		var host string
+		var provisioningErr error
 		registered, announced := false, false
 		scan := bufio.NewScanner(output)
 		for scan.Scan() {
 			line := scan.Text()
+			if err := quickTunnelProvisioningError(line); err != nil {
+				provisioningErr = err
+			}
 			if host == "" {
 				host = tunnelHost.FindString(line)
 			}
@@ -147,6 +166,9 @@ func (p *panel) tunnel(file *sharedFile) error {
 			}
 		}
 		connectorErr = cmd.Wait()
+		if provisioningErr != nil {
+			connectorErr = provisioningErr
+		}
 	}()
 	defer func() { cancel(); <-done }()
 	startup, endStartup := context.WithTimeout(ctx, 70*time.Second)
@@ -156,7 +178,10 @@ func (p *panel) tunnel(file *sharedFile) error {
 	case host := <-ready:
 		address = host + route
 	case <-done:
-		return fmt.Errorf("Cloudflare ha chiuso il tunnel durante l'avvio: %v", connectorErr)
+		if connectorErr == nil {
+			return errors.New("Cloudflare ha chiuso il tunnel durante l'avvio")
+		}
+		return fmt.Errorf("apertura del tunnel: %w", connectorErr)
 	case <-startup.Done():
 		return errors.New("Cloudflare non ha aperto il tunnel HTTPS")
 	}
