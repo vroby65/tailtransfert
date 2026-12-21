@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="it">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tailtransfert</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+  body { margin: 0; padding: 2rem 1rem; }
+  main { max-width: 35rem; margin: auto; }
+  h1 { margin: 0 0 1.5rem; font-size: 1.65rem; }
+  p { overflow-wrap: anywhere; }
+  button, input { font: inherit; }
+  button { padding: .5rem .75rem; cursor: pointer; }
+  .link { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .link input { flex: 1; min-width: 12rem; padding: .5rem; }
+  progress { width: 100%; margin-top: 1rem; }
+  output { display: block; min-height: 1.5em; margin: .75rem 0; }
+</style>
+<main>
+  <h1>Tailtransfert</h1>
+  <div id="picker">
+    <label for="file">File da condividere</label>
+    <input id="file" type="file">
+  </div>
+  <p id="filename" hidden></p>
+  <p id="status" role="status">Scegli un file.</p>
+  <section id="sharing" hidden>
+    <div class="link">
+      <input id="url" type="text" readonly aria-label="Indirizzo HTTPS">
+      <button id="copy">Copia indirizzo</button>
+    </div>
+    <progress id="progress" value="0" max="100" aria-label="Progresso del download"></progress>
+    <output id="amount" aria-label="Dati inviati"></output>
+  </section>
+  <button id="stop">Termina condivisione</button>
+</main>
+<script>
+  'use strict';
+  const element = id => document.getElementById(id);
+  const picker = element('file');
+  const status = element('status');
+  const link = element('url');
+  const copy = element('copy');
+  const stop = element('stop');
+  const messages = {
+    preparing: 'Apro il file…', connecting: 'Connessione a Cloudflare…',
+    opening: 'Attendo che il link HTTPS sia raggiungibile…',
+    ready: 'In attesa di un download.', sending: 'Download in corso.',
+    sent: 'Download inviato.', interrupted: 'Download interrotto.'
+  };
+  let closed = false, choosing = false;
+  function formatBytes(bytes) {
+    const unit = bytes >= 1048576 ? 1048576 : bytes >= 1024 ? 1024 : 1;
+    const value = new Intl.NumberFormat('it', { maximumFractionDigits: 1 }).format(bytes / unit);
+    return value + (unit === 1048576 ? ' MiB' : unit === 1024 ? ' KiB' : ' B');
+  }
+  function show(state) {
+    picker.disabled = choosing || Boolean(state.phase && state.phase !== 'error');
+    element('picker').hidden = picker.disabled;
+    element('filename').textContent = state.name;
+    element('filename').hidden = !state.name;
+    status.textContent = state.error || messages[state.phase] || 'Scegli un file.';
+    element('sharing').hidden = !state.url;
+    copy.disabled = !state.url;
+    if (link.value !== state.url) link.value = state.url;
+    const percent = state.phase === 'sent' ? 100 : state.size ? Math.min(99, Math.floor(100 * state.sent / state.size)) : 0;
+    element('progress').value = percent;
+    element('amount').textContent = `${percent}% · ${formatBytes(state.sent)} / ${formatBytes(state.size)}`;
+  }
+  async function refresh() {
+    if (closed) return;
+    try {
+      const response = await fetch('state', { cache: 'no-store' });
+      if (!response.ok) throw new Error();
+      const state = await response.json();
+      if (!closed) show(state);
+    } catch {
+      if (closed) return;
+      status.textContent = 'Tailtransfert non è raggiungibile.';
+      copy.disabled = true;
+    }
+    if (!closed) setTimeout(refresh, 350);
+  }
+  picker.addEventListener('change', async () => {
+    const file = picker.files[0];
+    if (!file) return;
+    choosing = true;
+    picker.disabled = true;
+    try {
+      const response = await fetch('share', {
+        method: 'POST', body: file,
+        headers: { 'X-File-Name': encodeURIComponent(file.name) }
+      });
+      if (!response.ok) status.textContent = await response.text();
+    } catch {
+      status.textContent = 'Impossibile aprire il file.';
+    } finally {
+      choosing = false;
+      picker.value = '';
+    }
+  });
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(link.value);
+      copy.textContent = 'Indirizzo copiato';
+      setTimeout(() => { copy.textContent = 'Copia indirizzo'; }, 1600);
+    } catch {
+      link.select();
+      status.textContent = 'Indirizzo selezionato. Copialo con Ctrl+C o ⌘C.';
+    }
+  });
+  stop.addEventListener('click', async () => {
+    closed = true;
+    try { await fetch('stop', { method: 'POST' }); } catch {}
+    picker.disabled = copy.disabled = stop.disabled = true;
+    element('picker').hidden = element('sharing').hidden = true;
+    status.textContent = 'Condivisione terminata.';
+  });
+  refresh();
+</script>
+</html>
