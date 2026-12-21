@@ -1,18 +1,24 @@
 # Tailtransfert
 
-Avvia `tailtransfert` e scegli un file con le frecce e Invio. La freccia a sinistra torna alla cartella precedente. Premi `c` per copiare il link, oppure selezionalo nel terminale.
+Avvia `tailtransfert`: si apre il selettore di file. Dopo la scelta, la finestra mostra il link; **Copia link** lo mette negli appunti con un click e **Chiudi** interrompe la condivisione. Il link resta anche selezionabile nella finestra.
 
-Il destinatario apre il link in un browser e premi **Scarica file** nella pagina. Non deve installare Tailcat né creare un account. La pagina carica il client WebAssembly di Tailcat da GitHub Pages e salva il file con il nome originale.
+Su Linux servono Zenity e un gestore degli appunti compatibile (`xclip`, `xsel` o `wl-clipboard`). Su Windows e macOS l’applicazione usa i dialoghi nativi e gli appunti di sistema.
 
-Il mittente mostra i byte inviati e chiude la condivisione dopo il primo invio completato. Esc annulla. Condividi il link con il destinatario, perché contiene l’indirizzo segreto per accedere al file.
+Il destinatario apre il link in un browser e preme **Scarica file** nella pagina. Non deve installare Tailcat né creare un account. La pagina carica il client WebAssembly di Tailcat da GitHub Pages e salva il file con il nome originale.
+
+Il mittente chiude la condivisione e la relativa finestra dopo il primo invio completato. Condividi il link con il destinatario, perché contiene l’indirizzo segreto per accedere al file.
 
 Il trasferimento usa Tailcat senza account e senza configurazioni sul modem. Quando serve il relay DERP, i byte del file viaggiano cifrati con WireGuard. [Come funziona Tailcat](https://github.com/tailscale/tailcat/blob/v0.8.0/README.md#how-it-works)
+
+## Download
+
+I binari precompilati per Linux, Windows e macOS (`amd64` e `arm64`) sono disponibili nelle [release GitHub](https://github.com/vroby65/tailtransfert/releases).
 
 ## Compilazione
 
 ```bash
-go test ./...
-CGO_ENABLED=0 go build -trimpath .
+GOTOOLCHAIN=auto go test ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go build -trimpath .
 ```
 
 La pagina pubblica si trova in `docs/` ed è servita da GitHub Pages. Contiene il client WebAssembly ufficiale di Tailcat 0.8.0; l’indirizzo della condivisione resta nel frammento dell’URL e non viene inviato a GitHub.
