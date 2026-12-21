@@ -24,7 +24,7 @@ function formatBytes(bytes) {
 
 async function loadTailcat() {
   const response = await fetch("main.wasm.gz");
-  if (!response.ok) throw new Error(`client Tailcat non disponibile (HTTP ${response.status})`);
+  if (!response.ok) throw new Error(`Tailcat client unavailable (HTTP ${response.status})`);
   const wasm = response.body.pipeThrough(new DecompressionStream("gzip"));
   const ready = new Promise((resolve) => { globalThis.onTailcatReady = resolve; });
   const go = new Go();
@@ -53,8 +53,8 @@ async function readResponseHead(conn) {
   let end = -1;
   while (end < 0) {
     const chunk = await conn.read();
-    if (chunk === null) throw new Error("Il mittente ha chiuso la connessione prima della risposta.");
-    if (data.length + chunk.length > 64 * 1024) throw new Error("Risposta HTTP troppo grande.");
+    if (chunk === null) throw new Error("The sender closed the connection before responding.");
+    if (data.length + chunk.length > 64 * 1024) throw new Error("HTTP response is too large.");
     const combined = new Uint8Array(data.length + chunk.length);
     combined.set(data);
     combined.set(chunk, data.length);
@@ -63,8 +63,8 @@ async function readResponseHead(conn) {
   }
   const lines = new TextDecoder().decode(data.subarray(0, end)).split("\r\n");
   const status = lines.shift().match(/^HTTP\/\d(?:\.\d)? (\d{3})/);
-  if (!status) throw new Error("Risposta HTTP non valida.");
-  if (Number(status[1]) !== 200) throw new Error(`Il mittente ha risposto HTTP ${status[1]}.`);
+  if (!status) throw new Error("Invalid HTTP response.");
+  if (Number(status[1]) !== 200) throw new Error(`The sender responded with HTTP ${status[1]}.`);
   const headers = {};
   for (const line of lines) {
     const colon = line.indexOf(":");
@@ -107,7 +107,7 @@ async function downloadFile() {
   progressElement.removeAttribute("value");
   let conn;
   try {
-    setStatus("Connessione al mittente…");
+    setStatus("Connecting to the sender…");
     conn = await tailcatDial({
       addr: address,
       derpMapURL: "https://tailcat.dev/derpmap.json",
@@ -127,11 +127,11 @@ async function downloadFile() {
       chunks.push(chunk);
       received += chunk.length;
       if (total === null) {
-        setStatus(`Ricevuti ${formatBytes(received)}…`);
+        setStatus(`Received ${formatBytes(received)}…`);
       } else {
         const percent = Math.min(100, Math.floor((100 * received) / total));
         progressElement.value = percent;
-        setStatus(`Ricevuti ${formatBytes(received)} di ${formatBytes(total)} (${percent}%)`);
+        setStatus(`Received ${formatBytes(received)} of ${formatBytes(total)} (${percent}%)`);
       }
     };
 
@@ -140,16 +140,16 @@ async function downloadFile() {
       const chunk = await conn.read();
       if (chunk === null) break;
       add(chunk);
-      if (total !== null && received > total) throw new Error("Il file ricevuto supera la dimensione dichiarata.");
+      if (total !== null && received > total) throw new Error("The received file exceeds the declared size.");
     }
-    if (total !== null && received !== total) throw new Error("Download incompleto.");
+    if (total !== null && received !== total) throw new Error("Incomplete download.");
     if (total === null) progressElement.removeAttribute("value");
     else progressElement.value = 100;
     startBrowserDownload(chunks, filename);
-    setStatus(`Download pronto: ${filename} (${formatBytes(received)}).`);
+    setStatus(`Download ready: ${filename} (${formatBytes(received)}).`);
   } catch (error) {
     progressElement.hidden = true;
-    setStatus(`Download non riuscito: ${error.message}`);
+    setStatus(`Download failed: ${error.message}`);
     downloadButton.disabled = false;
   } finally {
     if (conn) conn.close();
@@ -161,18 +161,18 @@ async function preparePage() {
   if (downloading) return;
   if (!shareAddress()) {
     downloadButton.disabled = true;
-    setStatus("Link incompleto: manca l’indirizzo della condivisione.");
+    setStatus("Incomplete link: the share address is missing.");
     return;
   }
   downloadButton.disabled = true;
-  setStatus("Carico il client Tailcat…");
+  setStatus("Loading the Tailcat client…");
   try {
     await ensureTailcat();
     if (!shareAddress()) return;
     downloadButton.disabled = false;
-    setStatus("Pronto per scaricare il file.");
+    setStatus("Ready to download the file.");
   } catch (error) {
-    setStatus(`Impossibile preparare il download: ${error.message}`);
+    setStatus(`Could not prepare the download: ${error.message}`);
   }
 }
 

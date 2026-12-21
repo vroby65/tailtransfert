@@ -1,18 +1,24 @@
 # Tailtransfert
 
-Avvia `tailtransfert` e scegli un file con le frecce e Invio. La freccia a sinistra torna alla cartella precedente. Premi `c` per copiare il link, oppure selezionalo nel terminale.
+Run `tailtransfert` to open the file picker. After you select a file, the window shows the link; **Copy link** copies it to the clipboard with one click, and **Close** ends the share. The link also remains selectable in the window.
 
-Il destinatario apre il link in un browser e premi **Scarica file** nella pagina. Non deve installare Tailcat né creare un account. La pagina carica il client WebAssembly di Tailcat da GitHub Pages e salva il file con il nome originale.
+Linux requires Zenity and a compatible clipboard manager (`xclip`, `xsel`, or `wl-clipboard`). On Windows and macOS, the application uses native dialogs and the system clipboard.
 
-Il mittente mostra i byte inviati e chiude la condivisione dopo il primo invio completato. Esc annulla. Condividi il link con il destinatario, perché contiene l’indirizzo segreto per accedere al file.
+The recipient opens the link in a browser and selects **Download file** on the page. They do not need to install Tailcat or create an account. The page loads Tailcat’s WebAssembly client from GitHub Pages and saves the file with its original name.
 
-Il trasferimento usa Tailcat senza account e senza configurazioni sul modem. Quando serve il relay DERP, i byte del file viaggiano cifrati con WireGuard. [Come funziona Tailcat](https://github.com/tailscale/tailcat/blob/v0.8.0/README.md#how-it-works)
+The sender ends the share and closes the window after the first completed transfer. Share the link with the recipient because it contains the secret address for accessing the file.
 
-## Compilazione
+Tailcat transfers files without accounts or router configuration. When the DERP relay is needed, the file bytes travel encrypted with WireGuard. [How Tailcat works](https://github.com/tailscale/tailcat/blob/v0.8.0/README.md#how-it-works)
+
+## Downloads
+
+Prebuilt binaries for Linux, Windows, and macOS (`amd64` and `arm64`) are available from [GitHub Releases](https://github.com/vroby65/tailtransfert/releases).
+
+## Build
 
 ```bash
-go test ./...
-CGO_ENABLED=0 go build -trimpath .
+GOTOOLCHAIN=auto go test ./...
+GOTOOLCHAIN=auto CGO_ENABLED=0 go build -trimpath .
 ```
 
-La pagina pubblica si trova in `docs/` ed è servita da GitHub Pages. Contiene il client WebAssembly ufficiale di Tailcat 0.8.0; l’indirizzo della condivisione resta nel frammento dell’URL e non viene inviato a GitHub.
+The public page lives in `docs/` and is served by GitHub Pages. It contains the official Tailcat 0.8.0 WebAssembly client; the share address remains in the URL fragment and is not sent to GitHub.

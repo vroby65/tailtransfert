@@ -43,7 +43,7 @@ func (s *share) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && !s.sending.CompareAndSwap(false, true) {
-			http.Error(w, "La condivisione è già in corso.", http.StatusConflict)
+			http.Error(w, "Share is already in progress.", http.StatusConflict)
 			return
 		}
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": s.name}))
@@ -80,7 +80,7 @@ func startTransfer(ctx context.Context, path string) (*transfer, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("scegli un file regolare")
+		return nil, fmt.Errorf("choose a regular file")
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -89,7 +89,7 @@ func startTransfer(ctx context.Context, path string) (*transfer, error) {
 	info, err = file.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		file.Close()
-		return nil, fmt.Errorf("impossibile leggere il file scelto")
+		return nil, fmt.Errorf("could not read the selected file")
 	}
 	tunnel := &tailcat.Server{Logf: func(string, ...any) {}}
 	startup, endStartup := context.WithTimeout(ctx, 25*time.Second)
@@ -98,7 +98,7 @@ func startTransfer(ctx context.Context, path string) (*transfer, error) {
 	if err != nil {
 		tunnel.Close()
 		file.Close()
-		return nil, fmt.Errorf("connessione a Tailcat: %w", err)
+		return nil, fmt.Errorf("Tailcat connection: %w", err)
 	}
 	t := &transfer{
 		share:   newShare(info.Name(), file, info.Size()),

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="it">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' https://tailcat.dev https://*.ipn.dev wss://*.ipn.dev; base-uri 'none'; form-action 'none'">
-<title>Scarica con Tailtransfert</title>
+<title>Download with Tailtransfert</title>
 <style>
   :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
   body { margin: 0; padding: 2rem 1rem; }
@@ -15,9 +15,9 @@
 </style>
 <main>
   <h1>Tailtransfert</h1>
-  <p id="status" role="status">Controllo il link…</p>
-  <button id="download" type="button" disabled>Scarica file</button>
-  <progress id="progress" max="100" aria-label="Avanzamento" hidden></progress>
+  <p id="status" role="status">Checking the link…</p>
+  <button id="download" type="button" disabled>Download file</button>
+  <progress id="progress" max="100" aria-label="Progress" hidden></progress>
 </main>
 <script src="wasm_exec.js"></script>
 <script src="client.js" defer></script>
